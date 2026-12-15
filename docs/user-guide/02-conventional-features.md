@@ -1022,6 +1022,22 @@ int a = {1};
 float3 a = {1, 2, 3};
 ```
 
+A vector argument supplies all of its components, in order. When a list of two or more elements leaves out components at the end, those components are zero, whether the earlier components come from scalars or from vectors. A constructor that you declare in an `extension` of the vector type and that takes the elements as they are is called instead. A list with a single element calls the constructor that takes that element, so a single scalar sets every component.
+
+```csharp
+// Equivalent to `float4 b = float4(1, float2(2,3), 4)`
+float4 b = {1, float2(2, 3), 4};
+
+// Equivalent to `float4 c = float4(1, 2, 3, 0)`
+float4 c = {1, 2, 3};
+
+// Equivalent to `float4 d = float4(1, float2(2,3), 0)`
+float4 d = {1, float2(2, 3)};
+
+// Equivalent to `float4 e = float4(1)`, which is `float4(1, 1, 1, 1)`
+float4 e = {1};
+```
+
 ### Initializer Lists - Arrays/Matrices
 
 #### Array Of Scalars
