@@ -747,6 +747,106 @@ bool SemanticsVisitor::createCtorInvokeExprForAbstractType(
     return true;
 }
 
+// Return how many components of a `vector<elementType, N>` an initializer-list
+// argument of type `argType` supplies: one for a scalar and `K` for a vector of
+// constant size `K`. Return zero for any other argument, such as a matrix, a
+// struct or a nested initializer list, because its share of the components is
+// not known.
+static IntegerLiteralValue getVectorComponentCountOfInitializerListArg(
+    Type* argType,
+    Type* elementType)
+{
+    argType = unwrapModifiedType(argType);
+    if (as<BasicExpressionType>(argType) || argType->equals(elementType))
+        return 1;
+    if (auto argVectorType = as<VectorExpressionType>(argType))
+    {
+        if (auto argElementCount = as<ConstantIntVal>(argVectorType->getElementCount()))
+            return argElementCount->getValue();
+    }
+    return 0;
+}
+
+// Return whether `checkedCtorExpr`, the checked constructor call that the
+// initializer-list arguments `listArgs` of a `vector<elementType, N>` were
+// resolved to, implicitly widens one of the arguments into more components,
+// for example by converting the scalar `1` into `int2(1, 1)`.
+static bool doesVectorCtorCallWidenArg(
+    Expr* checkedCtorExpr,
+    const List<Expr*>& listArgs,
+    Type* elementType)
+{
+    auto invokeExpr = as<InvokeExpr>(checkedCtorExpr);
+    SLANG_RELEASE_ASSERT(invokeExpr && invokeExpr->arguments.getCount() >= listArgs.getCount());
+
+    for (Index i = 0; i < listArgs.getCount(); ++i)
+    {
+        auto listArgComponentCount =
+            getVectorComponentCountOfInitializerListArg(listArgs[i]->type, elementType);
+        auto ctorArgComponentCount = getVectorComponentCountOfInitializerListArg(
+            invokeExpr->arguments[i]->type,
+            elementType);
+        if (listArgComponentCount != 0 && ctorArgComponentCount > listArgComponentCount)
+            return true;
+    }
+    return false;
+}
+
+// Append a default-initialized element to `ioArgs` for each component of
+// `vectorType` that the initializer-list arguments in `ioArgs` leave out, and
+// return whether any element was appended.
+//
+// Consider this example:
+//
+//     int4 v = { 1, int2(2, 3) };
+//
+// The list supplies three of the four components, so the missing `w` component
+// should be zero, just as it is for `int4 v = { 1, 2, 3 };`. Overload resolution
+// for `int4(1, int2(2, 3))` instead selects the constructor
+// `__init(vector<T,2> xy, vector<T,2> zw)` by implicitly converting `1` into
+// `int2(1, 1)`, giving `{ 1, 1, 2, 3 }`. The padded call
+// `int4(1, int2(2, 3), <default int>)` names every component, and because
+// vector truncation is not an implicit conversion, it resolves to
+// `__init(T x, vector<T,2> yz, T w)`, which takes each argument as it is.
+//
+// Nothing is appended when the number of components an argument supplies is
+// not known.
+static bool padPartialVectorInitializerListArgs(
+    ASTBuilder* astBuilder,
+    VectorExpressionType* vectorType,
+    SourceLoc loc,
+    List<Expr*>& ioArgs)
+{
+    // A vector has at most four components (`validateVectorElementCount` rejects
+    // more). Checking that here keeps an invalid `vector<T, 100000>` from getting
+    // one default element per component before that error is reported.
+    const IntegerLiteralValue kMaxVectorComponentCount = 4;
+    auto vectorElementCount = as<ConstantIntVal>(vectorType->getElementCount());
+    if (!vectorElementCount || vectorElementCount->getValue() > kMaxVectorComponentCount)
+        return false;
+
+    auto elementType = vectorType->getElementType();
+    IntegerLiteralValue suppliedComponentCount = 0;
+    for (auto arg : ioArgs)
+    {
+        auto componentCount = getVectorComponentCountOfInitializerListArg(arg->type, elementType);
+        if (componentCount == 0)
+            return false;
+        suppliedComponentCount += componentCount;
+    }
+
+    for (auto i = suppliedComponentCount; i < vectorElementCount->getValue(); ++i)
+    {
+        // An initializer list that already has a type and no arguments is the
+        // default value of that type; IR lowering materializes it.
+        auto defaultElementExpr = astBuilder->create<InitializerListExpr>();
+        defaultElementExpr->loc = loc;
+        defaultElementExpr->type = QualType(elementType);
+        ioArgs.add(defaultElementExpr);
+    }
+    return suppliedComponentCount < vectorElementCount->getValue();
+}
+
 // Try to coerce an initializer list to `toType` by invoking one of `toType`'s
 // explicit constructors, e.g. turning `float3 v = {a, b}` into `float3(a, b)`.
 // Returns whether such a coercion is possible. The return value must be the same
@@ -775,15 +875,36 @@ bool SemanticsVisitor::createInvokeExprForExplicitCtor(
 
         if (_hasExplicitConstructor(toStructDeclRef.getDecl(), false))
         {
-            auto ctorInvokeExpr = _createCtorInvokeExpr(
-                toType,
-                fromInitializerListExpr->loc,
-                fromInitializerListExpr->args);
+            List<Expr*> ctorArgs = fromInitializerListExpr->args;
+            auto ctorInvokeExpr =
+                _createCtorInvokeExpr(toType, fromInitializerListExpr->loc, ctorArgs);
 
             DiagnosticSink tempSink(getSourceManager(), nullptr, getSink());
 
             SemanticsVisitor subVisitor(withSink(&tempSink));
             ctorInvokeExpr = subVisitor.CheckTerm(ctorInvokeExpr);
+
+            // An initializer list for a vector lists its components in order, so
+            // a constructor that widens one of the elements into more components
+            // does not implement it. Resolve the call again with the missing
+            // trailing components spelled out as default values. A list with a
+            // single element always calls the constructor that takes it, so
+            // `int4 v = { 1 }` keeps calling the broadcast `__init(T value)`.
+            auto toVectorType = as<VectorExpressionType>(toType);
+            if (toVectorType && ctorArgs.getCount() > 1 && !tempSink.getErrorCount() &&
+                doesVectorCtorCallWidenArg(
+                    ctorInvokeExpr,
+                    ctorArgs,
+                    toVectorType->getElementType()) &&
+                padPartialVectorInitializerListArgs(
+                    m_astBuilder,
+                    toVectorType,
+                    fromInitializerListExpr->loc,
+                    ctorArgs))
+            {
+                ctorInvokeExpr = subVisitor.CheckTerm(
+                    _createCtorInvokeExpr(toType, fromInitializerListExpr->loc, ctorArgs));
+            }
 
             if (tempSink.getErrorCount())
             {
